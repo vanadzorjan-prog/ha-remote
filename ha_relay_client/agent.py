@@ -19,6 +19,7 @@ import socket
 import subprocess
 import threading
 import time
+import unicodedata
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -150,12 +151,56 @@ def remind(svc):
                  {"notification_id": NOTE_ID, "title": title, "message": f"{text}\n\n[Оплатить]({pay})"})
     except Exception as e:
         log(f"notification failed: {e}")
-    try:  # push to phones with the HA app (if the default notify service exists)
-        core_api("/services/notify/notify", {"title": title, "message": text, "data": {"url": pay, "clickAction": pay}})
-    except Exception:
-        pass
+    push(title, text, admins_only=True, url=pay)  # payment reminders: only the owner's (admins') phones
     json.dump({"last": mark}, open("/data/reminders.json", "w"))
     log(f"reminder sent: {title}")
+
+
+def _slug(s):
+    s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9]+", "_", s).strip("_")
+
+
+def phones(admins_only):
+    """notify services of the household's phones (HA companion app).
+    admins_only: phones of HA administrators (the one who pays); falls back to all phones if owners aren't linked."""
+    try:
+        ws = ha_ws()
+        try:
+            svcs = sorted(s for s in ws_call(ws, 1, {"type": "get_services"})["result"].get("notify", {})
+                          if s.startswith("mobile_app_"))
+            if not admins_only or not svcs:
+                return svcs
+            users = ws_call(ws, 2, {"type": "config/auth/list"})["result"]
+            admins = {u["id"] for u in users if u.get("is_admin") or "system-admin" in (u.get("group_ids") or [])}
+            ents = {e["entity_id"]: e for e in ws_call(ws, 3, {"type": "config/entity_registry/list"})["result"]}
+            devs = {d["id"]: d for d in ws_call(ws, 4, {"type": "config/device_registry/list"})["result"]}
+            mine = set()
+            for s in ws_call(ws, 5, {"type": "get_states"})["result"]:
+                a = s["attributes"]
+                if s["entity_id"].startswith("person.") and a.get("user_id") in admins:
+                    for t in a.get("device_trackers") or []:
+                        d = devs.get((ents.get(t) or {}).get("device_id")) or {}
+                        for nm in (d.get("name_by_user"), d.get("name")):
+                            if nm and "mobile_app_" + _slug(nm) in svcs:
+                                mine.add("mobile_app_" + _slug(nm))
+            return sorted(mine) or svcs
+        finally:
+            ws.close()
+    except Exception as e:
+        log(f"phone lookup failed: {e}")
+        return []
+
+
+def push(title, text, admins_only, url=None):
+    data = {"url": url, "clickAction": url} if url else None
+    targets = phones(admins_only) or ["notify"]  # no companion app phones: HA's default notify
+    for svc in targets:
+        try:
+            core_api(f"/services/notify/{svc}", {"title": title, "message": text, **({"data": data} if data else {})})
+        except Exception:
+            pass
+    log(f"push → {', '.join(targets)}")
 
 
 def show_message(m):
@@ -167,10 +212,7 @@ def show_message(m):
                  {"notification_id": f"ha_relay_msg_{int(m['id'])}", "title": title, "message": text})
     except Exception as e:
         log(f"message notification failed: {e}")
-    try:
-        core_api("/services/notify/notify", {"title": title, "message": text})
-    except Exception:
-        pass
+    push(title, text, admins_only=False)  # service messages: everyone in the house
     log(f"message shown: {title}")
 
 

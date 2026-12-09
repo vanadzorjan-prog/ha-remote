@@ -1,5 +1,5 @@
 name: Удалённый доступ
-version: "0.4.6"
+version: "0.4.7"
 slug: ha_relay_client
 description: Доступ к Home Assistant из интернета без белого IP — со сквозным шифрованием
 url: https://ha.ssn.am
